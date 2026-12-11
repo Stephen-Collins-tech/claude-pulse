@@ -1,0 +1,318 @@
+#!/usr/bin/env bash
+# runlog — wrap a long-running command so its liveness can be verified
+# externally instead of trusted on the process's own self-report.
+#
+# Problem this solves: a background agent (or any long job) reports "still
+# running, waiting on X" with no way for the caller to check whether that's
+# true. runlog makes every wrapped job answer three questions from the
+# outside, without touching the wrapped command's own output:
+#   1. Is the PID still alive?
+#   2. Is it making progress (heartbeat file touched every ~10s while alive)?
+#   3. What did it last print (tail of its own stdout/stderr)?
+#
+# Usage:
+#   runlog run <label> -- <command...>     start a job, return immediately
+#   runlog status [label]                  list jobs, or detail one
+#   runlog tail <label> [-f]               show/follow a job's log
+#   runlog kill <label>                    SIGTERM the job's real command pid
+#   runlog compress [--all]                gzip finished logs, rotate large active ones
+#   runlog gc [--days N]                   delete compressed archives older than N days (default 30)
+#
+# Storage: $RUNLOG_HOME (default ~/.runlog)/jobs/<label>-<start_ts>/
+#   meta.json   — label, cmd, cwd, pid, start_time, status, exit_code, end_time
+#   out.log     — line-buffered combined stdout+stderr of the wrapped command
+#   heartbeat   — touched every ~10s for as long as the PID is alive;
+#                 mtime age is the ground truth for "stuck vs working"
+
+set -euo pipefail
+
+RUNLOG_HOME="${RUNLOG_HOME:-$HOME/.runlog}"
+JOBS_DIR="$RUNLOG_HOME/jobs"
+mkdir -p "$JOBS_DIR"
+
+usage() {
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+  exit 1
+}
+
+job_dir_for_label() {
+  # Most recent job dir matching the label (jobs are <label>-<ts>).
+  local label="$1"
+  ls -dt "$JOBS_DIR/${label}-"* 2>/dev/null | head -1 || true
+}
+
+now_iso() { date -u +"%Y-%m-%dT%H:%M:%SZ"; }
+
+json_escape() {
+  # Minimal JSON string escaping for values we control (no embedded control chars expected).
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+write_meta() {
+  local dir="$1" pid="$2" status="$3" exit_code="$4" label="$5" cmd="$6" cwd="$7" start="$8" end="$9"
+  cat > "$dir/meta.json" <<EOF
+{
+  "label": "$(json_escape "$label")",
+  "cmd": "$(json_escape "$cmd")",
+  "cwd": "$(json_escape "$cwd")",
+  "pid": ${pid:-null},
+  "status": "$status",
+  "exit_code": ${exit_code:-null},
+  "start_time": "$start",
+  "end_time": $( [ -n "$end" ] && echo "\"$end\"" || echo null )
+}
+EOF
+}
+
+cmd_run() {
+  local label="$1"; shift
+  [ "${1:-}" = "--" ] && shift
+  [ $# -gt 0 ] || { echo "runlog run <label> -- <command...>" >&2; exit 1; }
+
+  local ts dir
+  ts="$(date -u +%Y%m%dT%H%M%SZ)"
+  dir="$JOBS_DIR/${label}-${ts}"
+  mkdir -p "$dir"
+
+  local cwd; cwd="$(pwd)"
+  local cmd_str="$*"
+  local start; start="$(now_iso)"
+
+  write_meta "$dir" "" "starting" "" "$label" "$cmd_str" "$cwd" "$start" ""
+
+  # Line-buffer stdout/stderr so the log reflects real-time progress — a
+  # fully-buffered command would only flush at exit, making a live process
+  # look falsely stuck under mtime-based staleness checks.
+  local buffer_cmd=()
+  if command -v stdbuf >/dev/null 2>&1; then
+    buffer_cmd=(stdbuf -oL -eL)
+  fi
+
+  # Launch and reap in the SAME subshell: `wait` only works on a direct
+  # child of the calling shell, so a separate detached "reaper" subshell
+  # can never successfully wait on this job's pid (it would be a sibling,
+  # not a parent). Backgrounding the real command *inside* this subshell
+  # makes it this subshell's direct child, so `wait` here is valid and the
+  # exit status gets recorded reliably once the command finishes.
+  (
+    # `set -m` gives the backgrounded command its own process group (pgid ==
+    # its pid), so `kill -TERM -<pid>` later reaches any children it spawns
+    # (e.g. a `bash -c 'git clone && train-model'` chain) too, not just
+    # the top-level process.
+    set -m
+    "${buffer_cmd[@]}" "$@" > "$dir/out.log" 2>&1 &
+    echo "$!" > "$dir/cmd.pid"
+    # `set -e` would otherwise abort this subshell the instant `wait` returns
+    # non-zero (always true for a signal-killed or failing command) — before
+    # write_meta ever runs, leaving the job stuck reporting "running" forever
+    # after it actually finished or was killed. Capture the real exit code
+    # without letting it trip -e.
+    ec=0
+    wait "$!" || ec=$?
+    end="$(now_iso)"
+    write_meta "$dir" "$(cat "$dir/cmd.pid")" "done" "$ec" "$label" "$cmd_str" "$cwd" "$start" "$end"
+  ) &
+  disown %1 2>/dev/null || true
+
+  # Wait briefly for the real command pid to be recorded (sub-second in
+  # practice; integer sleep only, since BSD/macOS sleep lacks fractional support).
+  local tries=0
+  while [ ! -f "$dir/cmd.pid" ] && [ "$tries" -lt 5 ]; do sleep 1; tries=$((tries + 1)); done
+  local pid; pid="$(cat "$dir/cmd.pid" 2>/dev/null || true)"
+
+  # Deliberately NOT writing a "running" meta.json update here: for a
+  # fast-finishing command, the completion subshell above can already have
+  # written "done" before this line runs, and overwriting it back to
+  # "running" would corrupt the record permanently (no third writer ever
+  # corrects it). meta.json has exactly two writers: "starting" here at
+  # launch, and "done" from the completion subshell — nothing in between.
+  # Liveness while running is derived from cmd.pid + process check instead
+  # (see current_pid/job_alive), not from a persisted "running" status.
+
+  # Heartbeat toucher: independent proof of liveness that doesn't depend on
+  # the wrapped command producing output. Stops within ~10s of the PID dying.
+  (
+    touch "$dir/heartbeat"
+    while [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; do
+      touch "$dir/heartbeat"
+      sleep 10
+    done
+  ) &
+  disown %1 2>/dev/null || true
+
+  echo "started: $label (pid $pid)"
+  echo "log:     $dir/out.log"
+  echo "status:  runlog status $label"
+}
+
+current_pid() {
+  # cmd.pid is the single source of truth for the real command's pid while
+  # it's running or has just finished — it's written once, never rewritten,
+  # so there's no race to read it. Fall back to meta.json's pid field only
+  # for a job that finished so long ago cmd.pid itself got cleaned up.
+  local dir="$1"
+  if [ -f "$dir/cmd.pid" ]; then
+    cat "$dir/cmd.pid"
+  else
+    grep -o '"pid": [0-9]*' "$dir/meta.json" 2>/dev/null | grep -o '[0-9]*' || true
+  fi
+}
+
+job_alive() {
+  local dir="$1"
+  local pid; pid="$(current_pid "$dir")"
+  [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null
+}
+
+heartbeat_age_secs() {
+  local dir="$1"
+  [ -f "$dir/heartbeat" ] || { echo "-1"; return; }
+  local mtime now
+  mtime=$(stat -f %m "$dir/heartbeat" 2>/dev/null || stat -c %Y "$dir/heartbeat" 2>/dev/null)
+  now=$(date +%s)
+  echo $(( now - mtime ))
+}
+
+cmd_status() {
+  local filter="${1:-}"
+  local dirs=()
+  if [ -n "$filter" ]; then
+    local d; d="$(job_dir_for_label "$filter")"
+    [ -n "$d" ] && dirs=("$d")
+  else
+    while IFS= read -r d; do dirs+=("$d"); done < <(ls -dt "$JOBS_DIR"/*/ 2>/dev/null)
+  fi
+
+  if [ ${#dirs[@]} -eq 0 ]; then
+    echo "no jobs found"
+    return
+  fi
+
+  for dir in "${dirs[@]}"; do
+    dir="${dir%/}"
+    local label status exit_code start pid
+    label=$(grep -o '"label": "[^"]*"' "$dir/meta.json" 2>/dev/null | cut -d'"' -f4)
+    status=$(grep -o '"status": "[^"]*"' "$dir/meta.json" 2>/dev/null | cut -d'"' -f4)
+    exit_code=$(grep -o '"exit_code": [0-9]*' "$dir/meta.json" 2>/dev/null | grep -o '[0-9]*' || echo "-")
+    start=$(grep -o '"start_time": "[^"]*"' "$dir/meta.json" 2>/dev/null | cut -d'"' -f4)
+    pid="$(current_pid "$dir")"
+    [ -n "$pid" ] || pid="-"
+
+    local alive="no"
+    job_alive "$dir" && alive="yes"
+
+    local hb_age; hb_age=$(heartbeat_age_secs "$dir")
+    local diagnosis="unknown"
+    if [ "$status" = "done" ]; then
+      diagnosis="finished (exit $exit_code)"
+    elif [ "$alive" = "yes" ] && [ "$hb_age" -ge 0 ] && [ "$hb_age" -lt 20 ]; then
+      diagnosis="alive, heartbeat fresh (${hb_age}s ago)"
+    elif [ "$alive" = "yes" ]; then
+      diagnosis="alive but heartbeat stale (${hb_age}s old) — investigate"
+    elif [ "$status" = "starting" ] && [ "$pid" = "-" ]; then
+      diagnosis="still starting (no pid recorded yet)"
+    else
+      diagnosis="DEAD (pid not found, status still '$status') — likely crashed without recording exit"
+    fi
+
+    echo "== $label =="
+    echo "  dir:       $dir"
+    echo "  pid:       $pid (alive: $alive)"
+    echo "  started:   $start"
+    echo "  diagnosis: $diagnosis"
+    local logfile="$dir/out.log"
+    [ -f "$logfile.gz" ] && logfile="$logfile.gz"
+    if [ -f "$logfile" ]; then
+      echo "  last log lines:"
+      if [[ "$logfile" == *.gz ]]; then
+        # `gzcat`, not `zcat` — macOS's `zcat` expects .Z (compress) format
+        # and errors on a real gzip file.
+        gzcat "$logfile" | tail -5 | sed 's/^/    /'
+      else
+        tail -5 "$logfile" | sed 's/^/    /'
+      fi
+    fi
+    echo
+  done
+}
+
+cmd_tail() {
+  local label="$1"; shift || true
+  local dir; dir="$(job_dir_for_label "$label")"
+  [ -n "$dir" ] || { echo "no job found for label: $label" >&2; exit 1; }
+  if [ "${1:-}" = "-f" ]; then
+    tail -f "$dir/out.log"
+  else
+    cat "$dir/out.log"
+  fi
+}
+
+cmd_kill() {
+  local label="$1"
+  local dir; dir="$(job_dir_for_label "$label")"
+  [ -n "$dir" ] || { echo "no job found for label: $label" >&2; exit 1; }
+  local pid; pid="$(current_pid "$dir")"
+  if [ -z "$pid" ] || ! kill -0 "$pid" 2>/dev/null; then
+    echo "job $label is not running"
+    exit 0
+  fi
+  # Negative pid == kill the whole process group (see `set -m` in cmd_run),
+  # so children of a multi-step command (e.g. `bash -c 'a && b'`) die too.
+  kill -TERM "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+  echo "sent SIGTERM to $label (pid $pid, process group)"
+}
+
+cmd_compress() {
+  local all="${1:-}"
+  local rotate_threshold_bytes=$((50 * 1024 * 1024)) # 50MB
+
+  for dir in "$JOBS_DIR"/*/; do
+    dir="${dir%/}"
+    [ -f "$dir/meta.json" ] || continue
+    local status; status=$(grep -o '"status": "[^"]*"' "$dir/meta.json" 2>/dev/null | cut -d'"' -f4)
+
+    if [ "$status" = "done" ] && [ -f "$dir/out.log" ]; then
+      gzip -f "$dir/out.log"
+      continue
+    fi
+
+    # Active job with an oversized log: rotate without losing history —
+    # archive the current log and start a fresh one in place, so a
+    # long-running job's disk usage stays bounded while it keeps writing.
+    # (status is "starting" for the whole in-progress window — there is no
+    # separate "running" status, see cmd_run's comment on the two-writer model.)
+    if [ "$status" != "done" ] && [ -f "$dir/out.log" ]; then
+      local size
+      size=$(stat -f %z "$dir/out.log" 2>/dev/null || stat -c %s "$dir/out.log" 2>/dev/null)
+      if [ "$size" -gt "$rotate_threshold_bytes" ] || [ "$all" = "--all" ]; then
+        local rotated="$dir/out.log.$(date -u +%Y%m%dT%H%M%SZ)"
+        cp "$dir/out.log" "$rotated"
+        : > "$dir/out.log"
+        gzip -f "$rotated"
+      fi
+    fi
+  done
+  echo "compress pass complete"
+}
+
+cmd_gc() {
+  local days=30
+  if [ "${1:-}" = "--days" ]; then days="$2"; fi
+  find "$JOBS_DIR" -name '*.gz' -mtime "+${days}" -delete 2>/dev/null || true
+  echo "gc complete (removed .gz archives older than ${days}d)"
+}
+
+main() {
+  local sub="${1:-}"; shift || true
+  case "$sub" in
+    run) cmd_run "$@" ;;
+    status) cmd_status "$@" ;;
+    tail) cmd_tail "$@" ;;
+    kill) cmd_kill "$@" ;;
+    compress) cmd_compress "$@" ;;
+    gc) cmd_gc "$@" ;;
+    *) usage ;;
+  esac
+}
+
+main "$@"

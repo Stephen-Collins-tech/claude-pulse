@@ -1,0 +1,30 @@
+#!/bin/sh
+# drift-check: warn when the current branch is behind its origin tracking branch.
+#
+# Local-disk files (CLAUDE.md, .claude/skills/*) are read as-is by agent sessions, not
+# fetched from origin — a checkout that's fallen behind can make a session reason from a
+# bug or doc that's already fixed upstream. This is a warning only: it never fails, so it
+# is safe to call from pre-push hooks without blocking a push.
+#
+# Usage: drift-check (run from anywhere inside the repo)
+
+set -eu
+
+root="$(git rev-parse --show-toplevel 2>/dev/null)" || exit 0
+cd "$root"
+
+git fetch origin --quiet 2>/dev/null || exit 0
+
+branch="$(git branch --show-current 2>/dev/null)"
+[ -n "$branch" ] || exit 0
+
+git rev-parse --verify "origin/$branch" >/dev/null 2>&1 || exit 0
+
+behind="$(git rev-list --count "HEAD..origin/$branch" 2>/dev/null || echo 0)"
+
+if [ "$behind" -gt 0 ] 2>/dev/null; then
+    name="$(basename "$root")"
+    echo "DRIFT: $name's $branch is $behind commit(s) behind origin/$branch — local CLAUDE.md/.claude/skills may be stale; pull before trusting them" >&2
+fi
+
+exit 0

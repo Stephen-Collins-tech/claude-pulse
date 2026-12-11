@@ -1,0 +1,35 @@
+# <workspace>
+
+Holding directory for all <project> work. Each repo in `repos.toml` lives in its own subdirectory
+and is its own git repo; **this parent tracks only the manifest, tooling and shared skills**. The
+repo subdirectories are gitignored here and must never be added (`bin/repos verify`, run by the
+pre-commit and pre-push hooks, blocks `git add -f` into them).
+
+## Visibility rules
+- Public: <list>. Private: <list> and this parent.
+- Public stays public, private stays private. Never copy strategy, roadmap, credentials or
+  internal numbers into a public repo (files, PR text, issues, commits).
+- Changing a repo's visibility is deliberate: change it on GitHub and in `repos.toml` together,
+  then run `bin/repos verify`.
+
+## Commands
+    bin/repos list | verify [--local] | bootstrap | move --from DIR [--apply]
+Enable hooks on a fresh clone: `git config core.hooksPath .githooks`.
+`verify` also prints a non-fatal DRIFT line per repo behind origin/main; local CLAUDE.md and
+skills are read off disk, so pull before trusting them.
+
+## Keeping the pulse's source of truth current
+Each private child repo's `PULSE.md` is the status record the pulse reads (via `status`).
+- Push with `status -C <repo> push "what changed" --thread <name> --next "next step"` at the end of
+  each meaningful piece of work (`--state closed` when done). Use the child repo's own thread
+  names; cross-repo work gets one thread in the repo that owns the next step.
+- Sync (`status -C <repo> sync`) before opening a PR or ending a long session, then commit
+  `PULSE.md` per that repo's branch rules. Never edit above its notes marker by hand.
+- Public repos carry no `PULSE.md`: their internal status goes in a private sibling's.
+- Do not record PR lists, release state or CI results; the pulse derives them live.
+- Keep it small: `status -C <repo> archive` when `status check` warns of 8+ closed threads.
+- If `/pulse` shows a STALE flag, fixing it (sync or archive) is part of the current session.
+
+## Working across repos
+- `/pulse` summarizes all repos; `/pulse <repo>` runs one in full.
+- Follow the rules of the repo you are editing, not this file's.

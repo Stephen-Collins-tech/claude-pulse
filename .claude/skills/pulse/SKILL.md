@@ -15,11 +15,23 @@ Read `repos.toml` in the working directory. Each `[[repo]]` has `name` (also the
 `private`) and optional `aliases`. An unknown argument: list valid names and stop. No argument
 means `all`.
 
+Entries with a `path` field are tooling, not project work: skip them in `all` unless asked by name.
+A repo's pulse skill is `./<name>/.claude/skills/*-pulse/SKILL.md`. Exception: a **public** repo
+must not carry status trackers or private references, so its pulse skill lives in this parent at
+`.claude/skills/<name>-pulse/SKILL.md` (see `examples/skills/public-repo-pulse`), and it has no
+`PULSE.md`; its internal status goes in a private sibling's `PULSE.md`. A repo with neither skill
+nor `PULSE.md` uses the generic steps below.
+
 ## Running one repo
 
 Dispatch to the `pulse-repo` subagent (Agent tool, `subagent_type: "pulse-repo"`) with the repo
 directory, gh repo and visibility in the prompt. If the repo has its own
-`.claude/skills/*-pulse/SKILL.md`, the agent follows that; otherwise it uses the generic steps.
+pulse skill, the agent follows that; otherwise it uses the generic steps. Optionally keep one
+dedicated agent per repo (`examples/agents/`) when a repo needs special rules; the generic
+`pulse-repo` agent is the fallback. If no agent can be launched, do it inline: check drift
+(`git -C ./<name> fetch origin --quiet && git -C ./<name> rev-list --count HEAD..origin/main`),
+follow the repo's pulse skill or the generic steps, and prefer committed docs from `origin/main`
+(`git show origin/main:PULSE.md`) over a possibly-stale checkout.
 
 ## Running `all`
 
