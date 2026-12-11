@@ -38,7 +38,7 @@ follow the repo's pulse skill or the generic steps, and prefer committed docs fr
 Launch one `pulse-repo` agent per repo in parallel (all in the same message). Per repo, at most
 two lines: the most important in-flight item and any staleness/health flag. Then one
 "needs attention" line for broken or stale things only (failing CI, a checkout behind origin,
-a PR marked do-not-merge, stalled scheduled jobs). Under 200 words total.
+a PR marked do-not-merge, a STALE flag from `status check`, stalled scheduled jobs). Under 200 words total.
 
 ## Visibility guard
 
