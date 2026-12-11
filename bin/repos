@@ -1,0 +1,192 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""repos: manage a holding directory of several git repos.
+
+  repos list
+  repos verify [--local] [--root DIR]   visibility + isolation checks (non-zero exit on failure)
+  repos bootstrap                       clone any missing repo from repos.toml, then symlink each
+                                        repo's `links` (e.g. a shared tools repo) into ~/.local/bin
+  repos move --from DIR [--apply]       move existing repos (and their NAME.worktrees dirs) in;
+                                        dry-run unless --apply
+
+Isolation invariants (verify): (1) the parent tracks no file inside any repo directory and
+gitignores each one, so a private repo can never be committed into the parent; (2) each repo's
+origin matches the manifest; (3) unless --local, each repo's real GitHub visibility equals the
+declared one, and the parent itself is private. --root checks repos at another location (for use
+before `move`).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import subprocess
+import sys
+import tomllib
+import os
+from pathlib import Path
+
+HOME = Path(__file__).resolve().parent.parent
+MANIFEST = tomllib.loads((HOME / "repos.toml").read_text())
+REPOS: list[dict] = MANIFEST["repo"]
+
+
+def run(*cmd: str, cwd: Path | None = None) -> subprocess.CompletedProcess[str]:
+    # Git exports GIT_DIR/GIT_WORK_TREE/GIT_INDEX_FILE to hooks; inherited, they make `git -C <repo>`
+    # act on the committing repo instead of <repo> (verify then misreads every other repo's origin).
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in {"GIT_SSH_COMMAND"}}
+    return subprocess.run(cmd, cwd=cwd, capture_output=True, text=True, env=env)
+
+
+def repo_dir(r: dict) -> Path:
+    return (HOME / r.get("path", r["name"])).resolve()
+
+
+BIN_DIR = Path.home() / ".local" / "bin"
+
+
+def link_tools() -> None:
+    """Symlink each repo's manifest `links` into ~/.local/bin; never overwrite a different target."""
+    for r in REPOS:
+        for rel in r.get("links", []):
+            target = repo_dir(r) / rel
+            link = BIN_DIR / Path(rel).name
+            if not target.exists():
+                print(f"  link skip {link.name}: {target} missing")
+            elif link.is_symlink() and link.resolve() == target.resolve():
+                print(f"  link ok   {link.name}")
+            elif link.exists() or link.is_symlink():
+                print(f"  link WARN {link} exists and points elsewhere ({link.resolve()}); left alone")
+            else:
+                BIN_DIR.mkdir(parents=True, exist_ok=True)
+                link.symlink_to(target)
+                print(f"  linked    {link.name} -> {target}")
+
+
+def slug(remote: str) -> str:
+    return remote.split(":", 1)[-1].removesuffix(".git")
+
+
+def gh_visibility(remote: str) -> str | None:
+    r = run("gh", "repo", "view", slug(remote), "--json", "visibility")
+    return json.loads(r.stdout)["visibility"].lower() if r.returncode == 0 else None
+
+
+def cmd_list(a: argparse.Namespace) -> int:
+    for r in REPOS:
+        print(f"{r['name']:<22} {r['visibility']:<8} {'present' if repo_dir(r).is_dir() else 'missing'}")
+    return 0
+
+
+def cmd_verify(a: argparse.Namespace) -> int:
+    root = a.root.resolve() if a.root else HOME
+    problems: list[str] = []
+    ignore = (HOME / ".gitignore").read_text().splitlines() if (HOME / ".gitignore").exists() else []
+    for r in REPOS:
+        name = r["name"]
+        if "path" not in r:
+            tracked = run("git", "ls-files", "--", name, cwd=HOME).stdout.split()
+            if tracked:
+                problems.append(f"{name}: parent TRACKS {len(tracked)} file(s) under it (would leak): {tracked[:3]}")
+            if f"/{name}/" not in ignore:
+                problems.append(f"{name}: /{name}/ missing from .gitignore")
+        repo = repo_dir(r) if "path" in r else root / name
+        if not repo.is_dir():
+            print(f"  skip {name}: not present at {repo}")
+            continue
+        origin = run("git", "remote", "get-url", "origin", cwd=repo).stdout.strip()
+        if origin != r["remote"]:
+            problems.append(f"{name}: origin {origin!r} != manifest {r['remote']!r}")
+        if not a.local:
+            actual = gh_visibility(r["remote"])
+            if actual != r["visibility"]:
+                problems.append(f"{name}: GitHub visibility {actual!r} != declared {r['visibility']!r}")
+            run("git", "fetch", "origin", "--quiet", cwd=repo)
+            branch = run("git", "branch", "--show-current", cwd=repo).stdout.strip()
+            if branch:
+                behind = run("git", "rev-list", "--count", f"HEAD..origin/{branch}", cwd=repo).stdout.strip()
+                if behind.isdigit() and int(behind) > 0:
+                    print(f"  DRIFT {name}: {branch} is {behind} commit(s) behind origin/{branch} — "
+                          f"local CLAUDE.md/.claude/skills here may be stale; pull before trusting them")
+    if not a.local:
+        parent_remote = MANIFEST["parent"]["remote"]
+        actual = gh_visibility(parent_remote)
+        if actual is not None and actual != "private":
+            problems.append(f"parent repo is {actual}, must be private")
+    for p in problems:
+        print(f"FAIL {p}")
+    print("verify: OK" if not problems else f"verify: {len(problems)} problem(s)")
+    return 1 if problems else 0
+
+
+def cmd_bootstrap(a: argparse.Namespace) -> int:
+    for r in REPOS:
+        dst = repo_dir(r)
+        if dst.is_dir():
+            continue
+        print(f"cloning {r['name']}")
+        if subprocess.run(["git", "clone", r["remote"], str(dst)]).returncode != 0:
+            return 1
+    link_tools()
+    return cmd_verify(argparse.Namespace(local=False, root=None))
+
+
+def cmd_move(a: argparse.Namespace) -> int:
+    src_root = a.src.resolve()
+    if not a.apply:
+        print("DRY RUN (pass --apply to move). Close every Claude session and editor in these repos first.")
+    rc = 0
+    for r in REPOS:
+        if "path" in r:
+            continue
+        name = r["name"]
+        src, dst = src_root / name, HOME / name
+        sib_src, sib_dst = src_root / f"{name}.worktrees", HOME / f"{name}.worktrees"
+        if not (src / ".git").exists():
+            print(f"skip {name}: no repo at {src}")
+            continue
+        if dst.exists():
+            print(f"REFUSE {name}: {dst} already exists")
+            rc = 1
+            continue
+        wts = [l.split()[1] for l in run("git", "worktree", "list", "--porcelain", cwd=src).stdout.splitlines()
+               if l.startswith("worktree ")]
+        outside = [w for w in wts if not (w.startswith(str(src)) or w.startswith(str(sib_src)))
+                   and Path(w).exists()]
+        print(f"{name}: {src} -> {dst}" + (f" (+ {sib_src.name})" if sib_src.is_dir() else ""))
+        for w in outside:
+            print(f"  note: worktree outside the move, will be repaired in place: {w}")
+        if not a.apply:
+            continue
+        shutil.move(str(src), str(dst))
+        moved = []
+        if sib_src.is_dir():
+            shutil.move(str(sib_src), str(sib_dst))
+            moved = [str(p) for p in sib_dst.iterdir() if p.is_dir()]
+        inner = dst / ".claude" / "worktrees"
+        moved += [str(p) for p in inner.iterdir() if p.is_dir()] if inner.is_dir() else []
+        run("git", "worktree", "repair", *moved, *outside, cwd=dst)
+    if a.apply:
+        return cmd_verify(argparse.Namespace(local=False, root=None)) or rc
+    return rc
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("list")
+    v = sub.add_parser("verify")
+    v.add_argument("--local", action="store_true")
+    v.add_argument("--root", type=Path)
+    sub.add_parser("bootstrap")
+    m = sub.add_parser("move")
+    m.add_argument("--from", dest="src", type=Path, required=True)
+    m.add_argument("--apply", action="store_true")
+    a = ap.parse_args()
+    return {"list": cmd_list, "verify": cmd_verify, "bootstrap": cmd_bootstrap, "move": cmd_move}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

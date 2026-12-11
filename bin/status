@@ -1,0 +1,254 @@
+#!/usr/bin/env -S uv run --script
+# /// script
+# requires-python = ">=3.11"
+# ///
+"""status: push-model project status for a git repo and all of its worktrees.
+
+Sessions *push* short status entries; `sync` renders them into the committed PULSE.md.
+
+  status push "summary" [--thread T] [--next "step"] [--state open|closed]
+  status show [-n 20]       unsynced entries (live, local, visible from every worktree)
+  status sync               merge unsynced entries into PULSE.md, clear the live log
+  status check [--json]     staleness of PULSE.md (age, commits on origin/main since it)
+  status archive [--days N] move closed threads untouched for N days (default 14) from PULSE.md
+                            into PULSE-ARCHIVE.md so the live thread table stays small
+
+Global: `-C PATH` runs against another repo (default: current directory).
+
+Live log lives in `<git-common-dir>/STATUS_LIVE.jsonl`: shared by every worktree of the repo,
+instantly visible, never committed. PULSE.md is the committed record that crosses machines.
+PULSE.md holds only what git/gh cannot tell you (intent, next steps, caveats); PRs, releases,
+CI and worktrees are derived live by the pulse skills, never written here.
+
+PULSE.md layout: generated header + thread table + recent entries, then a preserved
+`## Notes` section below the NOTES_MARKER. Hand-written caveats go in Notes; sync never
+touches it. A legacy file without the marker is moved verbatim into Notes on first sync.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+STATUS_FILE = "PULSE.md"
+ARCHIVE_FILE = "PULSE-ARCHIVE.md"
+ARCHIVE_DAYS = 14
+CLOSED_WARN = 8
+LIVE_FILE = "STATUS_LIVE.jsonl"
+NOTES_MARKER = "<!-- status:notes -->"
+DATA_RE = re.compile(r"<!-- status:data (\{.*?\}) -->", re.DOTALL)
+RECENT_KEEP = 15
+STALE_DAYS = 14
+STALE_COMMITS = 30
+
+
+def git(repo: Path, *args: str, check: bool = True) -> str:
+    r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+    if check and r.returncode != 0:
+        sys.exit(f"git {' '.join(args)} failed: {r.stderr.strip()}")
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def toplevel(repo: Path) -> Path:
+    return Path(git(repo, "rev-parse", "--show-toplevel"))
+
+
+def live_path(repo: Path) -> Path:
+    common = Path(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+    return common / LIVE_FILE
+
+
+def read_live(repo: Path) -> list[dict]:
+    p = live_path(repo)
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text().splitlines() if line.strip()]
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def cmd_push(repo: Path, a: argparse.Namespace) -> None:
+    entry = {
+        "timestamp": now_iso(),
+        "worktree": toplevel(repo).name,
+        "branch": git(repo, "rev-parse", "--abbrev-ref", "HEAD"),
+        "thread": a.thread,
+        "state": a.state,
+        "summary": a.summary,
+        "next": a.next,
+    }
+    with live_path(repo).open("a") as f:
+        f.write(json.dumps(entry) + "\n")
+    print(f"pushed [{a.thread}] -> {live_path(repo)}")
+
+
+def cmd_show(repo: Path, a: argparse.Namespace) -> None:
+    entries = read_live(repo)[-a.n :]
+    if not entries:
+        print("no unsynced entries")
+    for e in entries:
+        nxt = f" | next: {e['next']}" if e.get("next") else ""
+        print(f"[{e['timestamp']}] {e['worktree']} ({e['branch']}) [{e['thread']}/{e['state']}] {e['summary']}{nxt}")
+
+
+def load_doc(path: Path) -> tuple[dict, str]:
+    """Return (data, notes). Legacy/no file: empty data, whole old body as notes."""
+    if not path.exists():
+        return {"threads": {}, "recent": []}, ""
+    text = path.read_text()
+    m = DATA_RE.search(text)
+    if NOTES_MARKER in text and m:
+        notes = text.split(NOTES_MARKER, 1)[1].strip("\n")
+        if notes.startswith("## Notes"):
+            notes = notes[len("## Notes"):].strip("\n")
+        return json.loads(m.group(1)), notes
+    return {"threads": {}, "recent": []}, text.strip("\n")
+
+
+def esc(s: str) -> str:
+    return s.replace("|", "\\|").replace("\n", " ")
+
+
+def render(data: dict, notes: str, sha: str) -> str:
+    today = date.today().isoformat()
+    rows = ["| Thread | State | Latest | Next concrete step | Updated |", "|---|---|---|---|---|"]
+    for name, t in sorted(data["threads"].items(), key=lambda kv: kv[1]["updated"], reverse=True):
+        rows.append(
+            f"| {esc(name)} | {t['state']} | {esc(t['summary'])} | {esc(t.get('next') or '')} | {t['updated'][:10]} |"
+        )
+    recent = [
+        f"- {e['timestamp'][:10]} `{e['thread']}` ({e['worktree']}): {e['summary'].replace(chr(10), ' ')}"
+        for e in reversed(data["recent"])
+    ]
+    blob = json.dumps(data, separators=(",", ":")).replace("<", "\\u003c").replace(">", "\\u003e")
+    parts = [
+        f"---\nupdated: {today}\nupdated_at: {sha}\n---",
+        "# PULSE\n\n> Pushed via `status push`, rendered by `status sync`. Do not hand-edit above the notes "
+        "marker; put caveats under Notes. PRs, releases and CI are derived live, not recorded here.",
+        "## Threads\n\n" + "\n".join(rows),
+        "## Recent entries\n\n" + ("\n".join(recent) or "_none_"),
+        f"<!-- status:data {blob} -->",
+        f"{NOTES_MARKER}\n## Notes\n\n{notes}".rstrip(),
+    ]
+    return "\n\n".join(parts) + "\n"
+
+
+def cmd_sync(repo: Path, a: argparse.Namespace) -> None:
+    top = toplevel(repo)
+    entries = read_live(repo)
+    path = top / STATUS_FILE
+    data, notes = load_doc(path)
+    if not entries and path.exists() and NOTES_MARKER in path.read_text():
+        print("nothing to sync")
+        return
+    for e in entries:
+        data["threads"][e["thread"]] = {
+            "state": e["state"],
+            "summary": e["summary"],
+            "next": e.get("next"),
+            "updated": e["timestamp"],
+        }
+        data["recent"].append(e)
+    data["recent"] = data["recent"][-RECENT_KEEP:]
+    path.write_text(render(data, notes, git(top, "rev-parse", "--short", "HEAD")))
+    live = live_path(repo)
+    if live.exists():
+        live.unlink()
+    print(f"synced {len(entries)} entries -> {path} (review and commit it on main)")
+
+
+def cmd_archive(repo: Path, a: argparse.Namespace) -> None:
+    top = toplevel(repo)
+    path = top / STATUS_FILE
+    if not path.exists():
+        sys.exit(f"no {STATUS_FILE} to archive from")
+    data, notes = load_doc(path)
+    cutoff = datetime.now(timezone.utc).timestamp() - a.days * 86400
+    old = {n: t for n, t in data["threads"].items()
+           if t["state"] == "closed" and datetime.fromisoformat(t["updated"]).timestamp() < cutoff}
+    if not old:
+        print(f"nothing to archive (no closed threads older than {a.days} days)")
+        return
+    arch = top / ARCHIVE_FILE
+    lines = [] if arch.exists() else [
+        "# PULSE archive\n\nClosed threads moved out of PULSE.md by `status archive`. Append-only.\n",
+        "| Thread | Closed | Final summary |", "|---|---|---|"]
+    for n, t in sorted(old.items(), key=lambda kv: kv[1]["updated"]):
+        lines.append(f"| {esc(n)} | {t['updated'][:10]} | {esc(t['summary'])} |")
+        del data["threads"][n]
+    with arch.open("a") as f:
+        f.write("\n".join(lines) + "\n")
+    path.write_text(render(data, notes, git(top, "rev-parse", "--short", "HEAD")))
+    print(f"archived {len(old)} thread(s) -> {arch} (review and commit both files)")
+
+
+def cmd_check(repo: Path, a: argparse.Namespace) -> None:
+    top = toplevel(repo)
+    git(top, "fetch", "origin", "--quiet", check=False)
+    out: dict = {"repo": top.name, "doc": None, "updated": None, "age_days": None,
+                 "commits_since": None, "unsynced": 0, "oldest_unsynced_days": None, "stale": []}
+    text = git(top, "show", f"origin/main:{STATUS_FILE}", check=False)
+    if not text:
+        out["stale"].append(f"no {STATUS_FILE} on origin/main")
+    else:
+        out["doc"] = f"origin/main:{STATUS_FILE}"
+        fm = dict(re.findall(r"^(\w+): (.+)$", text.split("---", 2)[1], re.MULTILINE)) if text.startswith("---") else {}
+        if "updated" in fm:
+            out["updated"] = fm["updated"]
+            out["age_days"] = (date.today() - date.fromisoformat(fm["updated"])).days
+        sha = fm.get("updated_at")
+        if sha:
+            n = git(top, "rev-list", "--count", f"{sha}..origin/main", check=False)
+            out["commits_since"] = int(n) if n.isdigit() else None
+        if out["age_days"] is not None and out["age_days"] > STALE_DAYS:
+            out["stale"].append(f"doc is {out['age_days']} days old")
+        if out["commits_since"] is not None and out["commits_since"] > STALE_COMMITS:
+            out["stale"].append(f"{out['commits_since']} commits on origin/main since doc")
+    closed = len(re.findall(r"^\| .+? \| closed \|", text, re.MULTILINE)) if text else 0
+    if closed >= CLOSED_WARN:
+        out["stale"].append(f"{closed} closed threads in the live table: run `status archive`")
+    live = read_live(repo)
+    out["unsynced"] = len(live)
+    if live:
+        oldest = datetime.fromisoformat(live[0]["timestamp"])
+        out["oldest_unsynced_days"] = (datetime.now(timezone.utc) - oldest).days
+        if out["oldest_unsynced_days"] > 3:
+            out["stale"].append(f"{len(live)} unsynced entries, oldest {out['oldest_unsynced_days']}d old: run `status sync`")
+    if a.json:
+        print(json.dumps(out))
+        return
+    print(f"{out['repo']}: doc updated {out['updated']} ({out['age_days']}d), "
+          f"{out['commits_since']} commits since, {out['unsynced']} unsynced")
+    for s in out["stale"]:
+        print(f"  STALE: {s}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    ap.add_argument("-C", dest="repo", default=".", type=Path)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("push")
+    p.add_argument("summary")
+    p.add_argument("--thread", default="general")
+    p.add_argument("--next", default=None)
+    p.add_argument("--state", default="open", choices=["open", "closed"])
+    s = sub.add_parser("show")
+    s.add_argument("-n", type=int, default=20)
+    sub.add_parser("sync")
+    r = sub.add_parser("archive")
+    r.add_argument("--days", type=int, default=ARCHIVE_DAYS)
+    c = sub.add_parser("check")
+    c.add_argument("--json", action="store_true")
+    a = ap.parse_args()
+    {"push": cmd_push, "show": cmd_show, "sync": cmd_sync, "archive": cmd_archive, "check": cmd_check}[a.cmd](a.repo.resolve(), a)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

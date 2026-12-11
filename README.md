@@ -6,6 +6,10 @@ Claude Code skills that answer "where are we?" across several repos at once.
   short digest plus a needs-attention line. `/pulse <repo>` gives one repo in full.
 - `repo-pulse` — a generic single-repo skill built on `git` and `gh` only (PRs, issues, commits,
   unreleased changelog, CI, drift). Copy it per project to add project-specific checks.
+- `bin/status` — push-model status: sessions `status push` short entries, `status sync` renders a
+  committed `PULSE.md` (threads, next steps, caveats), `status check` flags staleness. Python via `uv`.
+- `bin/repos` + `.githooks/` — optional multi-repo workspace manifest (`repos.toml`): bootstrap,
+  verify origins and public/private visibility, hooks that stop private repos leaking into the parent.
 - `pulse-repo` — the cheap (haiku) read-only subagent the dispatcher uses.
 
 Design points worth stealing: read-only by contract; drift check first, because local skills and
@@ -14,13 +18,14 @@ repos; per-repo skills override the generic steps.
 
 ## Install
 
+See [docs/SETUP.md](docs/SETUP.md) for the full setup, checklist and CLAUDE.md snippet.
+
 ```bash
-./install.sh            # into ./.claude of the current directory
-./install.sh --user     # into ~/.claude
-cp repos.toml.example repos.toml   # then edit
+./install.sh --user     # skills + agent into ~/.claude (or ./install.sh DIR)
+./install.sh --tools    # link status and repos into ~/.local/bin
 ```
 
-Requires `git`; `gh` is optional but recommended.
+Requires `git` and `uv`; `gh` is optional but recommended.
 
 ## License
 

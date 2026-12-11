@@ -1,12 +1,21 @@
-# One [[repo]] per project. Each lives in ./<name>/ beside this file (gitignore the subdirs
-# if this directory is itself a git repo).
+# Manifest of repos that live under this directory. Each is its own git repo, cloned into a
+# directory of the same name and gitignored here: this parent tracks only the manifest and tooling.
+# Optional `path` (relative to this file) places a repo outside this directory; such repos are
+# verified but never moved or gitignore-checked. Optional `links` are repo-relative executables
+# that `bin/repos bootstrap` symlinks into ~/.local/bin. `visibility` is a declaration that
+# `bin/repos verify` checks against GitHub.
+
+[parent]
+remote = "git@github.com:me/my-workspace.git"
+visibility = "private"
+
 [[repo]]
 name = "my-app"
-remote = "me/my-app"
+remote = "git@github.com:me/my-app.git"
 visibility = "public"
 aliases = ["app"]
 
 [[repo]]
 name = "my-infra"
-remote = "me/my-infra"
+remote = "git@github.com:me/my-infra.git"
 visibility = "private"

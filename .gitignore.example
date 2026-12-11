@@ -1,0 +1,6 @@
+# Each managed repo is its own git repo; never track it in this parent.
+# Add one line per repo in repos.toml, e.g.:
+/my-app/
+/my-infra/
+/*.worktrees/
+/.claude/worktrees/
