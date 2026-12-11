@@ -1,0 +1,12 @@
+# One [[repo]] per project. Each lives in ./<name>/ beside this file (gitignore the subdirs
+# if this directory is itself a git repo).
+[[repo]]
+name = "my-app"
+remote = "me/my-app"
+visibility = "public"
+aliases = ["app"]
+
+[[repo]]
+name = "my-infra"
+remote = "me/my-infra"
+visibility = "private"
