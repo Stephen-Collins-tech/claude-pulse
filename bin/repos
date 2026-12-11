@@ -66,7 +66,9 @@ def link_tools() -> None:
 
 
 def slug(remote: str) -> str:
-    return remote.split(":", 1)[-1].removesuffix(".git")
+    """owner/name from git@host:owner/name.git or https://host/owner/name(.git)."""
+    path = remote.split("://", 1)[1].split("/", 1)[1] if "://" in remote else remote.split(":", 1)[-1]
+    return path.removesuffix(".git")
 
 
 def gh_visibility(remote: str) -> str | None:
