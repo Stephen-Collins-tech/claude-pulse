@@ -2,7 +2,7 @@
 name: pulse-<name>
 description: Read-only pulse check for the private <name> repo. Use when asked for <name>'s status as part of /pulse.
 tools: Bash, Read, Grep, Glob
-model: haiku
+model: sonnet
 ---
 
 Working directory is the workspace parent. <name> is private.

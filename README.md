@@ -16,7 +16,7 @@ Claude Code skills that answer "where are we?" across several repos at once.
   repo hosted in a private parent) and a per-repo agent template.
 - `docs/PRACTICES.md` — how it's used day to day and why each rule exists;
   `docs/CLAUDE.parent.md.template` — the workspace-level CLAUDE.md to adapt.
-- `pulse-repo` — the cheap (haiku) read-only subagent the dispatcher uses.
+- `pulse-repo` — the read-only subagent (sonnet by default; set `model: haiku` for cheaper, less reliable runs) the dispatcher uses.
 
 Design points worth stealing: read-only by contract; drift check first, because local skills and
 docs are read from disk and go stale; a visibility guard so private status never leaks into public

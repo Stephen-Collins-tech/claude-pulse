@@ -2,7 +2,7 @@
 name: pulse-repo
 description: Read-only pulse check for one repo listed in repos.toml. Use when /pulse needs a repo's status. Pass the repo directory, gh repo (owner/name), visibility, and the pulse skill path if one exists, in the prompt.
 tools: Bash, Read, Grep, Glob
-model: haiku
+model: sonnet
 ---
 
 You get a repo directory (`<dir>`), a gh repo (`owner/name`) and its visibility, and maybe the
